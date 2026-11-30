@@ -249,36 +249,6 @@ function brightnessRadius(g: number) {
 function markerZoomScale(zoom: number) {
   return Math.max(.82, Math.min(1.38, .92 + .16 * Math.log2(zoom + .5)));
 }
-function median(values: number[]) {
-  values.sort((a, b) => a - b); const middle = Math.floor(values.length / 2);
-  return values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
-}
-function localProperMotionResiduals(data: Catalog, projection: Float32Array) {
-  const cellSize = .18, bins = new Map<string, { population: Population; x: number; y: number; indices: number[] }>();
-  data.stars.forEach((star, index) => {
-    if (star[7] == null || star[8] == null || !Number.isFinite(star[7]) || !Number.isFinite(star[8])) return;
-    const x = Math.floor(projection[index * 2] / cellSize), y = Math.floor(projection[index * 2 + 1] / cellSize), pop = population(star), key = `${pop}:${x}:${y}`;
-    const bin = bins.get(key); if (bin) bin.indices.push(index); else bins.set(key, { population: pop, x, y, indices: [index] });
-  });
-  const localField = new Map<string, { pmra: number; pmdec: number }>();
-  for (const [key, bin] of bins) {
-    let neighbours: number[] = [];
-    for (let radius = 1; radius <= 5; radius++) {
-      neighbours = [];
-      for (let y = bin.y - radius; y <= bin.y + radius; y++) for (let x = bin.x - radius; x <= bin.x + radius; x++) neighbours.push(...(bins.get(`${bin.population}:${x}:${y}`)?.indices ?? []));
-      if (neighbours.length >= 32) break;
-    }
-    if (neighbours.length < 8) continue;
-    localField.set(key, { pmra: median(neighbours.map(index => data.stars[index][7] as number)), pmdec: median(neighbours.map(index => data.stars[index][8] as number)) });
-  }
-  const residuals = new Float32Array(data.stars.length * 2); residuals.fill(Number.NaN);
-  data.stars.forEach((star, index) => {
-    if (star[7] == null || star[8] == null) return;
-    const x = Math.floor(projection[index * 2] / cellSize), y = Math.floor(projection[index * 2 + 1] / cellSize), field = localField.get(`${population(star)}:${x}:${y}`); if (!field) return;
-    residuals[index * 2] = star[7] - field.pmra; residuals[index * 2 + 1] = star[8] - field.pmdec;
-  });
-  return residuals;
-}
 function pointInPolygon(x: number, y: number, vertices: ScreenPoint[]) {
   let inside = false;
   for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
@@ -295,6 +265,7 @@ export default function Home() {
   const screenRef = useRef<Float32Array | null>(null);
   const projectionRef = useRef<Float32Array | null>(null);
   const localMotionResidualsRef = useRef<Float32Array | null>(null);
+  const residualWorkerRef = useRef<Worker | null>(null);
   const renderColorsRef = useRef<string[]>([]);
   const renderMetricsRef = useRef<Float32Array | null>(null);
   const camera = useRef({ zoom: 1.05, panX: 0, panY: 0 });
@@ -330,6 +301,7 @@ export default function Home() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [showProperMotion, setShowProperMotion] = useState(false);
   const [showResidualMotion, setShowResidualMotion] = useState(false);
+  const [residualMotionStatus, setResidualMotionStatus] = useState<'idle' | 'computing' | 'ready'>('idle');
   const [showClusters, setShowClusters] = useState(false);
   const [showObjectLabels, setShowObjectLabels] = useState(false);
   const [manualMode, setManualMode] = useState(false);
@@ -347,10 +319,12 @@ export default function Home() {
       const renderMetrics = new Float32Array(data.stars.length * 2), renderColors = new Array<string>(data.stars.length);
       data.stars.forEach((star, index) => { const position = skyPosition(star[1], star[2]); projection[index * 2] = position.x; projection[index * 2 + 1] = position.y; });
       data.stars.forEach((star, index) => { const g = star[3] ?? 18.5; renderColors[index] = starColor(star[4]); renderMetrics[index * 2] = brightnessRadius(g); renderMetrics[index * 2 + 1] = Math.max(.28, Math.min(.94, .32 + (20.5 - g) * .08)); });
-      catalogRef.current = data; projectionRef.current = projection; localMotionResidualsRef.current = localProperMotionResiduals(data, projection); screenRef.current = new Float32Array(data.stars.length * 3); renderColorsRef.current = renderColors; renderMetricsRef.current = renderMetrics; setCatalog(data); setLoading('Catalogue ready');
+      catalogRef.current = data; projectionRef.current = projection; screenRef.current = new Float32Array(data.stars.length * 3); renderColorsRef.current = renderColors; renderMetricsRef.current = renderMetrics; setCatalog(data); setLoading('Catalogue ready');
     }).catch(() => setLoading('Could not load catalog.json'));
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => () => residualWorkerRef.current?.terminate(), []);
 
   const totalCounts = useMemo(() => { const result = { L: 0, S: 0, B: 0 }; catalog?.stars.forEach(star => result[population(star)]++); return result; }, [catalog]);
   const counts = useMemo(() => { const result = { L: 0, S: 0, B: 0 }; catalog?.stars.forEach(star => { const pop = population(star), g = star[3] ?? 18.5, color = star[4] ?? 0; if (enabled[pop] && g >= magMin && g <= magMax && color >= colorMin && color <= colorMax && matchesSpectral(star, spectralFilter) && matchesObjectType(star, objectTypeFilter)) result[pop]++; }); return result; }, [catalog, colorMax, colorMin, enabled, magMax, magMin, objectTypeFilter, spectralFilter]);
@@ -657,6 +631,30 @@ export default function Home() {
   }
   function pickStar(clientX: number, clientY: number, hitRadius = 11) { const rect = canvasRef.current?.getBoundingClientRect(), screen = screenRef.current; if (!rect || !screen || !catalog) return; const x = clientX - rect.left, y = clientY - rect.top; let best = -1, bestD = hitRadius * hitRadius; for (let i = 0; i < catalog.stars.length; i++) { if (!screen[i * 3 + 2]) continue; const dx = screen[i * 3] - x, dy = screen[i * 3 + 1] - y, d = dx * dx + dy * dy; if (d < bestD) { bestD = d; best = i; } } selectedRegion.current = null; if (best >= 0) { coordinateFocus.current = { ra: catalog.stars[best][1], dec: catalog.stars[best][2] }; updateSelection(best); } else { coordinateFocus.current = null; updateSelection(null); } draw(); }
   function toggle(pop: Population) { setEnabled(current => ({ ...current, [pop]: !current[pop] })); }
+  function disableResidualMotion() {
+    residualWorkerRef.current?.terminate(); residualWorkerRef.current = null;
+    setResidualMotionStatus(localMotionResidualsRef.current ? 'ready' : 'idle'); setShowResidualMotion(false);
+  }
+  function toggleResidualMotion(enabled: boolean) {
+    if (!enabled) { disableResidualMotion(); return; }
+    setShowProperMotion(false);
+    if (localMotionResidualsRef.current) { setShowResidualMotion(true); setResidualMotionStatus('ready'); return; }
+    const data = catalogRef.current, projection = projectionRef.current; if (!data || !projection || residualWorkerRef.current) return;
+    setResidualMotionStatus('computing');
+    const input = new Float32Array(data.stars.length * 5);
+    data.stars.forEach((star, index) => {
+      input[index * 5] = projection[index * 2]; input[index * 5 + 1] = projection[index * 2 + 1];
+      input[index * 5 + 2] = star[7] ?? Number.NaN; input[index * 5 + 3] = star[8] ?? Number.NaN;
+      input[index * 5 + 4] = population(star) === 'L' ? 0 : population(star) === 'S' ? 1 : 2;
+    });
+    const worker = new Worker(publicUrl('residual-motion-worker.js')); residualWorkerRef.current = worker;
+    worker.onmessage = event => {
+      localMotionResidualsRef.current = new Float32Array(event.data as ArrayBuffer); residualWorkerRef.current = null; worker.terminate();
+      setResidualMotionStatus('ready'); setShowResidualMotion(true);
+    };
+    worker.onerror = () => { residualWorkerRef.current = null; worker.terminate(); setResidualMotionStatus('idle'); setNotice('Could not prepare the residual proper-motion layer'); };
+    worker.postMessage(input.buffer, [input.buffer]);
+  }
   function clearSelection() { selectedRegion.current = null; updateSelection(null); coordinateFocus.current = null; targetPan.current = { x: camera.current.panX, y: camera.current.panY }; draw(); }
   function resetView() { setMagMin(MAG_MIN); setMagMax(MAG_MAX); setColorMin(COLOR_MIN); setColorMax(COLOR_MAX); setSpectralFilter('ALL'); setObjectTypeFilter('ALL'); setEnabled({ L: true, S: true, B: true }); updateSelection(null); setNotice(''); frameAll(); }
   function focusStar(index: number) {
@@ -695,8 +693,8 @@ export default function Home() {
       <aside className={`control-panel ${filtersOpen ? 'filters-open' : ''}`}><div className="panel-heading"><span>Explore</span><div><button type="button" className="mobile-filter-toggle" onClick={() => setFiltersOpen(open => !open)}>{filtersOpen ? 'Hide filters' : 'Show filters'}</button><button onClick={resetView}>Reset</button></div></div><div className="search-wrap"><form className="search-box" onSubmit={search}><span>⌕</span><input value={query} onFocus={() => setShowSuggestions(true)} onChange={e => { setQuery(e.target.value); setShowSuggestions(true); }} onBlur={() => setShowSuggestions(false)} aria-label="Search sources, clusters or coordinates" placeholder="ID, cluster, RA Dec" autoComplete="off" /></form>{showSuggestions && query.trim().length >= 2 && <div className="search-suggestions" role="listbox">{searchSuggestions.length ? searchSuggestions.map((suggestion, index) => <button key={`${suggestion.kind}-${suggestion.label}-${index}`} type="button" role="option" aria-selected="false" onMouseDown={event => event.preventDefault()} onClick={() => chooseSuggestion(suggestion)}><span>{suggestion.label}</span><small>{suggestion.detail}</small></button>) : <p>No matching names</p>}</div>}</div>{notice && <p className="notice">{notice}</p>}
         <div className="control-group"><p>Population</p><button className={`filter-row ${enabled.L ? 'active' : ''}`} onClick={() => toggle('L')}>LMC <b>{formatCount(counts.L)} <em>/ {formatCount(totalCounts.L)}</em></b></button><button className={`filter-row ${enabled.S ? 'active' : ''}`} onClick={() => toggle('S')}>SMC <b>{formatCount(counts.S)} <em>/ {formatCount(totalCounts.S)}</em></b></button><button className={`filter-row ${enabled.B ? 'active' : ''}`} onClick={() => toggle('B')}>Bridge <b>{formatCount(counts.B)} <em>/ {formatCount(totalCounts.B)}</em></b></button></div>
         <div className="control-group map-layers"><p>Map layers</p>
-          <label><input type="checkbox" checked={showProperMotion} onChange={event => { setShowProperMotion(event.target.checked); if (event.target.checked) setShowResidualMotion(false); }} /><span><b>Proper motion</b><small>Gaia corrected vectors</small></span></label>
-          <label><input type="checkbox" checked={showResidualMotion} onChange={event => { setShowResidualMotion(event.target.checked); if (event.target.checked) setShowProperMotion(false); }} /><span><b>Residual proper motion</b><small>Local median field subtracted</small></span></label>
+          <label><input type="checkbox" checked={showProperMotion} onChange={event => { setShowProperMotion(event.target.checked); if (event.target.checked) disableResidualMotion(); }} /><span><b>Proper motion</b><small>Gaia corrected vectors</small></span></label>
+          <label><input type="checkbox" checked={showResidualMotion || residualMotionStatus === 'computing'} onChange={event => toggleResidualMotion(event.target.checked)} /><span><b>Residual proper motion</b><small>{residualMotionStatus === 'computing' ? 'Preparing local reference field…' : 'Local median field subtracted'}</small></span></label>
           <label><input type="checkbox" checked={showClusters} onChange={event => setShowClusters(event.target.checked)} /><span><b>Clusters</b><small>Click a marker to zoom into its reference region</small></span></label>
           <label><input type="checkbox" checked={showObjectLabels} onChange={event => setShowObjectLabels(event.target.checked)} /><span><b>Object labels</b><small>Name, G magnitude and BP−RP colour</small></span></label>
         </div>
